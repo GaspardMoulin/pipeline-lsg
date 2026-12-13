@@ -391,6 +391,10 @@
   .sc-msg b{color:var(--text);}
   .sc-msg .btn{margin-top:14px;margin-right:8px;}
   .scwrap.reading .sc-side{display:none;}
+  .sc-warn{background:rgba(248,113,113,.10);border-color:rgba(248,113,113,.45);color:var(--text);}
+  .sc-editor{flex:1;min-height:55vh;width:100%;resize:none;border:0;border-top:1px solid var(--border-soft);margin-top:10px;background:var(--bg);color:var(--text);
+    font-family:ui-monospace,Menlo,Consolas,monospace;font-size:14px;line-height:1.6;padding:16px 20px;outline:none;tab-size:2;}
+  .sc-editor:focus{box-shadow:inset 0 0 0 1px var(--gold-line);}
   @media (max-width:760px){
     .scwrap{padding:12px;flex-direction:column;}
     .sc-side{width:auto;flex:1;}
@@ -398,6 +402,7 @@
     .scwrap.open .sc-side{display:none;}
     .sc-tools .back{display:inline-block;}
     .sc-body.vw-body{padding:14px 16px 50px;}
+    .sc-editor{font-size:16px;padding:12px 14px;min-height:60vh;}   /* 16 px : pas de zoom automatique sur iPhone */
   }
 
   /* ---------- Connect screen ---------- */
@@ -1538,11 +1543,14 @@ async function ghRead(name, conf){
   if(!j || Array.isArray(j)) return null;
   return { text:await ghFileText(j,c), sha:j.sha };
 }
-/** Écrit un fichier (un commit). Renvoie le nouveau sha. Lève CONFLICT si le fichier a changé ailleurs. */
-async function ghWrite(name, text, sha, message, conf){
+/** Écrit un fichier de données (dans le dossier des données) : un commit. Renvoie le nouveau sha. */
+async function ghWrite(name, text, sha, message, conf){ const c=conf||ghConf(); return ghWritePath(ghDataPath(name,c), text, sha, message, c); }
+/** Écrit un fichier à son chemin complet depuis la racine du dépôt (un commit). Renvoie le nouveau sha.
+ *  Lève CONFLICT si le fichier a changé ailleurs (sha périmé : 409, ou 422 quand un sha est fourni). */
+async function ghWritePath(path, text, sha, message, conf){
   const c=conf||ghConf();
   const body={ message, content:b64enc(text), branch:c.branch||'main' }; if(sha) body.sha=sha;
-  const r=await ghFetch('/contents/'+ghEnc(ghDataPath(name,c)), { method:'PUT', body:JSON.stringify(body), headers:{'Content-Type':'application/json'} }, c);
+  const r=await ghFetch('/contents/'+ghEnc(path), { method:'PUT', body:JSON.stringify(body), headers:{'Content-Type':'application/json'} }, c);
   if(r.status===409 || (r.status===422 && sha)) throw new Error('CONFLICT');
   if(!r.ok) throw ghErr(r);
   return (await r.json()).content.sha;
@@ -2695,6 +2703,8 @@ let scSel=null;          // id de la carte affichée
 let scDoc=null;          // dernier script lu : {cardId, etat:'lecture'|'ok'|'erreur', ...}
 let scVoixOff=false;     // n'afficher que le bloc « Voix off »
 let scReading=false;     // mode lecture : la liste est masquée
+let scEdit=null;         // édition en cours : {cardId, path, orig, text, busy, conflict, err} (texte brut, fins de ligne \n)
+let scKept=null;         // texte non enregistré gardé après « Recharger la version distante » : {cardId, text}
 let scFs=Math.min(32,Math.max(13,Number(localStorage.getItem(SC_FS_KEY))||18));
 
 const scHasPath=c=>!!((c.scriptPath||'').trim()||(c.folderPath||'').trim());
@@ -2749,10 +2759,10 @@ function scSortMd(list){
 }
 /** Source « dossier relié » (Chrome / Brave). Chaque fichier : {name, read()} ; read() rend {size, text()}. */
 const scSourceDisk={
-  async file(p){ const r=await resolveCardPath(p,'file'); return r ? { name:r.handle.name, read:()=>r.handle.getFile() } : null; },
+  async file(p){ const r=await resolveCardPath(p,'file'); return r ? { name:r.handle.name, handle:r.handle, read:()=>r.handle.getFile() } : null; },
   async dir(p){
     const r=await resolveCardPath(p,'directory'); if(!r) return null;
-    const out=[]; for await (const [n,h] of r.handle.entries()) if(h.kind==='file') out.push({ name:n, read:()=>h.getFile() });
+    const out=[]; for await (const [n,h] of r.handle.entries()) if(h.kind==='file') out.push({ name:n, handle:h, read:()=>h.getFile() });
     return scSortMd(out);
   },
 };
@@ -2785,16 +2795,16 @@ async function ghResolve(segs, kind, conf){
 }
 function scSourceGh(){
   const conf=ghConf();
-  const lire=j=>({ size:j.size||0, text:()=>ghFileText(j,conf) });
+  const lire=j=>({ size:j.size||0, sha:j.sha, text:()=>ghFileText(j,conf) });   // sha = garde-fou pour réécrire
   return {
     async file(p){
       const segs=scRepoSegs(p); if(!segs) return null;
-      const r=await ghResolve(segs,'file',conf); return r ? { name:r.j.name||segs[segs.length-1], read:async()=>lire(r.j) } : null;
+      const r=await ghResolve(segs,'file',conf); return r ? { name:r.j.name||segs[segs.length-1], repoPath:r.path, read:async()=>lire(r.j) } : null;
     },
     async dir(p){
       const segs=scRepoSegs(p); if(!segs) return null;
       const r=await ghResolve(segs,'dir',conf); if(!r) return null;
-      return scSortMd(r.j.filter(x=>x.type==='file').map(x=>({ name:x.name, read:async()=>{
+      return scSortMd(r.j.filter(x=>x.type==='file').map(x=>({ name:x.name, repoPath:x.path, read:async()=>{
         const j=await ghContents(x.path,conf); if(!j || Array.isArray(j)) throw new Error('fichier introuvable dans le dépôt'); return lire(j); } })));
     },
   };
@@ -2824,7 +2834,9 @@ async function scLoad(c, pick){
     const note=(!pick && !file && sp) ? 'Le script indiqué dans la carte est introuvable '+(usingGH?'dans le dépôt':'dans les dossiers reliés')+' : voici le premier script du dossier de la carte.' : '';
     const f=await cur.read();
     if(f.size>2000000) return { etat:'erreur', why:'tropgros', path:cur.path };
-    return { etat:'ok', text:await f.text(), name:cur.name, path:cur.path, md:/\.md$/i.test(cur.name), opts:opts.map(o=>({ name:o.name, path:o.path })), note };
+    // w = de quoi réécrire ce fichier depuis l'éditeur : chemin réel dans le dépôt + sha lu, ou handle disque + date lue
+    const w=usingGH ? { kind:'gh', repoPath:cur.repoPath, sha:f.sha } : { kind:'disk', handle:cur.handle, mod:f.lastModified };
+    return { etat:'ok', text:await f.text(), name:cur.name, path:cur.path, md:/\.md$/i.test(cur.name), opts:opts.map(o=>({ name:o.name, path:o.path })), note, w };
   }catch(e){ console.error(e); return { etat:'erreur', why:'erreur', msg:e.message, gh:usingGH }; }
 }
 /** Bloc(s) dont le titre contient « Voix off » (jusqu'au titre suivant de même niveau ou plus haut). */
@@ -2913,11 +2925,22 @@ function renderScReader(){
   const d=(scDoc && scDoc.cardId===c.id) ? scDoc : { etat:'lecture' };
   const ok=d.etat==='ok', vo=ok && d.md ? voixOffSection(d.text) : '';
   const showVO=scVoixOff && !!vo;
-  const alt=ok && d.opts.length>1 ? `<select id="sc-alt" title="Autres scripts de la carte">${d.opts.map(o=>`<option value="${esc(o.path)}"${o.path===d.path?' selected':''}>${esc(o.name)}</option>`).join('')}</select>` : '';
+  const edit=(scEdit && ok && scEdit.cardId===c.id && scEdit.path===d.path) ? scEdit : null;
+  // Modifier : possible si le script a été lu par GitHub ou dans un dossier relié (pas en mode navigateur seul)
+  const canEdit=ok && d.w && (d.w.kind==='gh' ? !!d.w.repoPath : !!d.w.handle);
+  const editTip=canEdit ? 'Modifier le texte Markdown du script'
+    : (!usingGH && !liveRoots.some(r=>r._dh && !r.needsReconnect)) ? 'Mode navigateur seul : relie le dossier « Skip LSG Local » (Chrome ou Brave) ou connecte GitHub pour modifier un script'
+    : 'Ouvre d\'abord un script lisible';
+  const alt=!edit && ok && d.opts.length>1 ? `<select id="sc-alt" title="Autres scripts de la carte">${d.opts.map(o=>`<option value="${esc(o.path)}"${o.path===d.path?' selected':''}>${esc(o.name)}</option>`).join('')}</select>` : '';
   let body;
   if(d.etat==='lecture') body='<div class="sc-msg">Lecture du script…</div>';
   else if(!ok) body='<div class="sc-msg">'+scMsg(d)+'</div>';
-  else body=(d.note?'<div class="sc-note">'+esc(d.note)+'</div>':'')
+  else if(edit) body=(edit.conflict ? '<div class="sc-note sc-warn"><b>Ce script a été modifié ailleurs</b> (autre appareil ou PC) depuis son ouverture : rien n\'a été écrasé. Ton texte est toujours ici.<br>'
+        +'<button class="linkbtn" data-sca="copy">Copier mon texte</button> · <button class="linkbtn" data-sca="reload">Recharger la version distante</button> (ton texte sera copié dans le presse-papiers et gardé)</div>' : '')
+    +(edit.err ? '<div class="sc-note sc-warn">'+esc(edit.err)+'</div>' : '')
+    +'<textarea id="sc-editor" class="sc-editor" spellcheck="true" aria-label="Texte Markdown du script"></textarea>';
+  else body=(scKept && scKept.cardId===c.id ? '<div class="sc-note">Ton texte non enregistré est gardé : <button class="linkbtn" data-sca="copykept">Copier mon texte</button> · <button class="linkbtn" data-sca="editkept">Le reprendre dans l\'éditeur</button></div>' : '')
+    +(d.note?'<div class="sc-note">'+esc(d.note)+'</div>':'')
     +`<div class="sc-body vw-body${showVO?' vo':''}" style="--sc-fs:${scFs}px">`
     +(d.md ? renderMarkdown(showVO?vo:d.text) : '<pre class="vw-pre">'+escHtml(d.text)+'</pre>')+'</div>';
   el.innerHTML=`<div class="sc-rhead">
@@ -2925,16 +2948,24 @@ function renderScReader(){
       ${alt}
       <div class="sc-tools">
         <button class="back" data-sca="back">← Liste</button>
+        ${edit ? `<button data-sca="save" class="on" title="Enregistrer (Ctrl+S)">💾 Enregistrer</button>
+        <button data-sca="cancel" title="Annuler (Échap)">Annuler</button>
+        <button data-sca="copy" title="Copier le texte de l'éditeur">Copier</button>
+      </div></div>${body}` : `
         <button data-sca="vo" class="${showVO?'on':''}" ${vo?'title="N\'afficher que le texte à enregistrer"':'disabled title="Aucune section « Voix off » dans ce script"'}>🎙 Voix off seule</button>
         <button data-sca="fs-" title="Texte plus petit">A−</button><button data-sca="fs+" title="Texte plus grand">A+</button>
         <button data-sca="read" class="${scReading?'on':''}" title="Masquer la liste">⛶ Lecture</button>
+        <button data-sca="edit" ${canEdit?'':'disabled'} title="${esc(editTip)}">✏️ Modifier</button>
         <button data-sca="copy" ${ok?'':'disabled'} title="Copier le texte affiché">Copier</button>
         <button data-sca="card" title="Ouvrir la carte">Carte</button>
-      </div></div>${body}`;
+      </div></div>${body}`}`;
+  if(edit) $('#sc-editor').value=edit.text;   // valeur posée après coup : aucun souci d'échappement
 }
 
 // ---------- Actions ----------
-async function scOpen(id, pick){
+async function scOpen(id, pick, force){
+  if(!force && !scConfirmLeave()) return;   // modifications non enregistrées : on demande avant de changer
+  scEdit=null; if(!force) scKept=null;
   scSel=id; const c=scCard(); if(!c) return;
   const tok={}; scDoc={ cardId:id, etat:'lecture', tok };
   renderScList(); renderScReader();
@@ -2943,7 +2974,66 @@ async function scOpen(id, pick){
   scDoc={ ...d, cardId:id }; renderScReader();
 }
 /** Appelé quand les dossiers connectés changent (boot, nouvelle connexion) : relit le script affiché. */
-function scRootsChanged(){ if(currentView!=='scripts') return; if(scSel) scOpen(scSel, scDoc&&scDoc.path); else renderScReader(); }
+function scRootsChanged(){ if(currentView!=='scripts' || scEdit) return; /* ne pas écraser une édition en cours */ if(scSel) scOpen(scSel, scDoc&&scDoc.path); else renderScReader(); }
+// ---------- Édition d'un script ----------
+const scNorm=t=>String(t).replace(/\r\n?/g,'\n');   // le champ de texte travaille en fins de ligne \n
+function scEditDirty(){ return !!(scEdit && scEdit.text!==scEdit.orig); }
+/** Avant de quitter l'éditeur (autre carte, autre vue, retour liste) : true si on peut partir. */
+function scConfirmLeave(){
+  if(scEditDirty() && !confirm('Le script a des modifications non enregistrées.\n\nOK = les abandonner.\nAnnuler = rester dans l\'éditeur.')) return false;
+  scEdit=null; return true;
+}
+function scStartEdit(text){
+  const d=scDoc; if(!d || d.etat!=='ok' || !d.w) return;
+  scEdit={ cardId:d.cardId, path:d.path, orig:scNorm(d.text), text:scNorm(text!=null?text:d.text) };
+  renderScReader();
+  const t=$('#sc-editor'); if(t){ t.focus(); t.setSelectionRange(0,0); t.scrollTop=0; }
+}
+function scCancelEdit(){
+  if(scEditDirty() && !confirm('Abandonner tes modifications ?')) return;
+  scEdit=null; renderScReader();
+}
+/** Enregistre le texte de l'éditeur : GitHub (chemin réel dans le dépôt, sha lu à l'ouverture) ou disque (handle du fichier). */
+async function scSave(){
+  const ed=scEdit, d=scDoc;
+  if(!ed || ed.busy || !d || !d.w) return;
+  if(!scEditDirty()){ scEdit=null; renderScReader(); return; }   // rien à enregistrer
+  const txt=/\r\n/.test(d.text) ? ed.text.replace(/\n/g,'\r\n') : ed.text;   // garde les fins de ligne Windows du fichier
+  ed.busy=true; ed.err=''; ed.conflict=false;
+  const b=$('[data-sca="save"]'); if(b){ b.disabled=true; b.textContent='Enregistrement…'; }
+  const fin=msg=>{ ed.busy=false; if(msg!=null){ ed.err=msg; } if(scEdit===ed) renderScReader(); };
+  try{
+    if(d.w.kind==='gh'){
+      try{ d.w.sha=await ghWritePath(d.w.repoPath, txt, d.w.sha, 'Script : modification depuis l\'appli ('+d.name+')'); }
+      catch(e){ if(e.message!=='CONFLICT') throw e; ed.conflict=true; return fin(null); }   // rien n'est écrasé
+    } else {
+      const h=d.w.handle;
+      if(!(await verifyPermission(h,true,true))) return fin('Écriture refusée par le navigateur : autorise la modification du dossier quand il le demande. Rien n\'a été enregistré ; ton texte reste dans l\'éditeur.');
+      const cur=await h.getFile();
+      if(d.w.mod && cur.lastModified!==d.w.mod && !confirm('Ce fichier a été modifié sur le disque depuis son ouverture.\n\nOK = l\'écraser avec ton texte.\nAnnuler = ne rien enregistrer (ton texte reste dans l\'éditeur).')) return fin(null);
+      const w=await h.createWritable(); await w.write(txt); await w.close();
+      d.w.mod=(await h.getFile()).lastModified;
+    }
+    d.text=txt; scKept=null;
+    if(scEdit===ed) scEdit=null;
+    renderScReader(); toast('Script enregistré');
+  }catch(e){ console.error(e); fin('Échec de l\'enregistrement : '+e.message+'. Rien n\'a été enregistré ; ton texte reste dans l\'éditeur.'); }
+}
+/** Conflit GitHub : recharge la version distante, en gardant le texte de Skip (presse-papiers + bandeau). */
+function scReloadRemote(){
+  if(!scEdit || !scDoc) return;
+  const mine=scEdit.text;
+  navigator.clipboard.writeText(mine).then(()=>toast('Ton texte est copié dans le presse-papiers')).catch(()=>{});
+  scKept={ cardId:scDoc.cardId, text:mine }; scEdit=null;
+  scOpen(scSel, scDoc.path, true);
+}
+window.addEventListener('beforeunload',e=>{ if(scEditDirty()){ e.preventDefault(); e.returnValue=''; } });
+document.addEventListener('keydown',e=>{
+  if(!scEdit || currentView!=='scripts') return;
+  if((e.ctrlKey||e.metaKey) && !e.altKey && (e.key||'').toLowerCase()==='s'){ e.preventDefault(); scSave(); }
+  else if(e.key==='Escape' && e.target && e.target.id==='sc-editor'){ e.preventDefault(); scCancelEdit(); }
+});
+
 async function scReauth(rootId){ await resyncRoot(rootId); if(scSel) scOpen(scSel); }
 
 $('#scriptswrap').addEventListener('click',e=>{
@@ -2952,7 +3042,14 @@ $('#scriptswrap').addEventListener('click',e=>{
   const it=t.closest('[data-scc]'); if(it){ scOpen(it.dataset.scc); return; }
   const a=t.closest('[data-sca]'); if(!a || a.disabled) return;
   const k=a.dataset.sca;
-  if(k==='back'){ scSel=null; scReading=false; renderScList(); renderScReader(); }
+  if(k==='back'){ if(!scConfirmLeave()) return; scSel=null; scReading=false; renderScList(); renderScReader(); }
+  else if(k==='edit'){ scStartEdit(); }
+  else if(k==='save'){ scSave(); }
+  else if(k==='cancel'){ scCancelEdit(); }
+  else if(k==='reload'){ scReloadRemote(); }
+  else if(k==='copykept' && scKept){ navigator.clipboard.writeText(scKept.text).then(()=>toast('Ton texte est copié')).catch(()=>toast('Copie impossible')); }
+  else if(k==='editkept' && scKept){ const t=scKept.text; scKept=null; scStartEdit(t); }
+  else if(k==='copy' && scEdit){ navigator.clipboard.writeText(scEdit.text).then(()=>toast('Texte de l\'éditeur copié')).catch(()=>toast('Copie impossible')); }
   else if(k==='vo'){ scVoixOff=!scVoixOff; renderScReader(); }
   else if(k==='fs-' || k==='fs+'){
     scFs=Math.min(32,Math.max(13,scFs+(k==='fs+'?2:-2))); localStorage.setItem(SC_FS_KEY,scFs);
@@ -2967,6 +3064,7 @@ $('#scriptswrap').addEventListener('click',e=>{
   else if(k==='connect'){ connectRoot(); }
   else if(k==='reauth'){ scReauth(a.dataset.root); }
 });
+$('#scriptswrap').addEventListener('input',e=>{ if(e.target.id==='sc-editor' && scEdit) scEdit.text=e.target.value; });
 $('#scriptswrap').addEventListener('change',e=>{ if(e.target.id==='sc-alt' && scSel) scOpen(scSel, e.target.value); });
 $('#sc-search').oninput=e=>{ scSearch=e.target.value; renderScList(); };
 $('#sc-search-clear').onclick=()=>{ scSearch=''; $('#sc-search').value=''; renderScList(); $('#sc-search').focus(); };
@@ -3342,6 +3440,7 @@ function applyShift(){
 //  VUES & ÉVÉNEMENTS
 // ============================================================
 function setView(v){
+  if(currentView==='scripts' && v!=='scripts' && !scConfirmLeave()) return;   // éditeur de script non enregistré
   currentView=v;
   [['focus','#v-focus'],['board','#v-board'],['week','#v-week'],['calendar','#v-cal'],['files','#v-files'],['scripts','#v-scripts']].forEach(([k,id])=>$(id).classList.toggle('active',v===k));
   $('#focuswrap').style.display=v==='focus'?'block':'none';
